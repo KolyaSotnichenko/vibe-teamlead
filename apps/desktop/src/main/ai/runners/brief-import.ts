@@ -25,16 +25,20 @@ import type { StreamEvent } from '../session/types';
 /** Brief files larger than this are refused (they would not fit the analyst's context anyway). */
 const MAX_BRIEF_BYTES = 20 * 1024 * 1024;
 /**
- * How many parts of a proposal one run asks the analyst for. Each part is a model session of about
- * 25 tasks, so this is some 400 tasks, more than a brief needs; it ends a run that would not end.
- * What is left then is shown with the proposal as not covered, never dropped in silence.
+ * Parts in a row that cover nothing more of the brief before the run ends. There is no limit on the
+ * number of parts: a brief needs as many tasks as it has requirements. A part covers more when the
+ * app's own check finds more of the brief's requirements covered or left out than ever before, or
+ * when less of the brief is without a task than ever before. Both can only happen so many times,
+ * so a run always ends; what is left then is shown with the proposal as not covered.
  */
-const MAX_PARTS = 16;
-/** Parts in a row that may leave as much of the brief without a task before the run ends */
 const MAX_STALE_PARTS = 2;
 /** How much of a brief's text is searched for requirement ids, and how many are kept */
 const MAX_ID_SCAN_CHARS = 2_000_000;
 const MAX_BRIEF_IDS = 2000;
+/** The ids the app gives the requirements of a brief that does not number its own */
+const ITEM_PREFIX = 'REQ';
+/** A brief has a structure to check when it shows at least this many requirements */
+const MIN_BRIEF_ITEMS = 3;
 
 const TEXT_EXTENSIONS = new Set(['.md', '.markdown', '.txt', '.text']);
 /** Converted to text with macOS textutil; on Windows only .docx is read (docxText) */
@@ -255,24 +259,153 @@ export function briefRequirementIds(text: string): string[] {
   return out;
 }
 
+/** A requirement of the brief the app checks: its id, and what it is when the id is the app's own */
+export interface BriefRequirement {
+  id: string;
+  /** Where it is in the brief and what it says; none for an id the brief writes itself */
+  label?: string;
+}
+
+const MD_HEADING = /^(#{1,6})\s+(.+?)\s*#*\s*$/;
+/** 1.  1)  1.2  1.2.3.  a)  (each followed by text) */
+const NUMBERED = /^(\d{1,3}(?:\.\d{1,3})+\.?|\d{1,3}[.)])\s+(.+)$|^([a-zа-яіїєґ])\)\s+(.+)$/i;
+const BULLET = /^[-*+•◦▪▫‣●○■□–—]\s+(.+)$/;
+/** A table of contents line: dot leaders or a tab before a page number */
+const TOC_LINE = /(?:\.{3,}|…+|\t)\s*\d{1,4}\s*$/;
+
+/** The plain text of a heading or list item: no emphasis, links, checkboxes or extra space. Pure. */
+function itemText(raw: string): string {
+  return raw
+    .replace(/^\[[ xX]\]\s+/, '')
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/(\*\*|__|`)/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
+
+/**
+ * The requirements of a brief that does not number them: what its headings and list items say,
+ * found in its structure (Markdown headings, bullets and numbered items, outline numbers such as
+ * 3.2.1, indented sub-items). Only the most detailed entries count: a heading or an item with
+ * entries under it is where they are, not a requirement of its own. Each gets an app id (REQ-1,
+ * REQ-2…) and a label with its place in the brief. Code blocks, tables and a table of contents
+ * are skipped. None when the brief shows fewer than three, so prose is left to the analyst. Pure.
+ */
+export function briefRequirementItems(text: string): BriefRequirement[] {
+  interface Node { rank: number; text: string; heading: boolean; parent?: Node; hasChild: boolean }
+  const nodes: Node[] = [];
+  const stack: Node[] = [];
+  let fenced = false;
+  for (const rawLine of text.slice(0, MAX_ID_SCAN_CHARS).split(/\r?\n/)) {
+    const line = rawLine.replace(/\s+$/, '');
+    if (/^\s*(```|~~~)/.test(line)) {
+      fenced = !fenced;
+      continue;
+    }
+    if (fenced || !line.trim() || /^\s*\|/.test(line) || TOC_LINE.test(line)) continue;
+    const indent = (line.match(/^\s*/)?.[0] ?? '').replace(/\t/g, '    ').length;
+    const body = line.trim();
+    let rank: number;
+    let raw: string;
+    let heading = false;
+    const md = indent < 4 ? MD_HEADING.exec(body) : null;
+    const numbered = NUMBERED.exec(body);
+    const bullet = BULLET.exec(body);
+    if (md) {
+      rank = md[1].length;
+      raw = md[2];
+      heading = true;
+    } else if (numbered) {
+      // Outline numbers go deeper with each segment: 3 holds 3.1, which holds 3.1.1
+      const segments = numbered[1] ? numbered[1].replace(/[.)]$/, '').split('.').length : 4;
+      rank = 10 + indent * 10 + segments;
+      raw = numbered[2] ?? numbered[4];
+    } else if (bullet) {
+      rank = 10 + indent * 10 + 5;
+      raw = bullet[1];
+    } else {
+      continue;
+    }
+    const content = itemText(raw);
+    if (content.replace(/[^\p{L}\p{N}]/gu, '').length < 2) continue;
+    while (stack.length && stack[stack.length - 1].rank >= rank) stack.pop();
+    const parent = stack[stack.length - 1];
+    if (parent) parent.hasChild = true;
+    const node: Node = { rank, text: content, heading, parent, hasChild: false };
+    nodes.push(node);
+    stack.push(node);
+  }
+  const leaves = nodes.filter((n) => !n.hasChild);
+  if (leaves.length < MIN_BRIEF_ITEMS) return [];
+  return leaves.slice(0, MAX_BRIEF_IDS).map((node, index) => {
+    const path: string[] = [];
+    for (let up = node.parent; up; up = up.parent) path.unshift(clip(up.text, 60));
+    return { id: `${ITEM_PREFIX}-${index + 1}`, label: clip([...path, clip(node.text, 160)].join(' › '), 300) };
+  });
+}
+
+/**
+ * What of the brief the app checks itself: the ids the brief numbers its requirements with, or,
+ * when it has none, the requirements its headings and list items state. Pure.
+ */
+export function briefRequirements(text: string): BriefRequirement[] {
+  const ids = briefRequirementIds(text);
+  return ids.length ? ids.map((id) => ({ id })) : briefRequirementItems(text);
+}
+
+/** How a requirement is shown and sent back: the brief's id alone, or the app's id with what it is. Pure. */
+function requirementLine(req: BriefRequirement): string {
+  return req.label ? `${req.id}: ${req.label}` : req.id;
+}
+
+/** The brief's requirements the proposal covers or leaves out on purpose. Pure. */
+function accountedFor(requirements: BriefRequirement[], output: BriefProposalOutput): number {
+  const covered = idsIn(output.tasks.flatMap((t) => cleanList(t.covers)));
+  const excluded = idsIn(notBuiltOf(output.notBuilt).map((n) => n.what));
+  return requirements.filter((r) => covered.has(r.id) || excluded.has(r.id)).length;
+}
+
+/** A task's `covers` with what each of the app's own ids stands for, so the team knows what it builds. Pure. */
+function labelledCovers(covers: string[] | undefined, requirements: BriefRequirement[]): string[] | undefined {
+  const labels = new Map(requirements.filter((r) => r.label).map((r) => [r.id, r.label as string]));
+  if (!labels.size || !covers) return covers;
+  return covers.map((item) => (labels.has(item) ? `${item} (${labels.get(item)})` : item));
+}
+
+/** The requirements the app found itself, for the analyst to read and cover by their ids. Pure. */
+export function requirementsMarkdown(requirements: BriefRequirement[]): string {
+  return [
+    '# Requirements of the brief',
+    '',
+    'The brief does not number its requirements, so the app gave each one an id. They come from its headings and list items, in order. Put these ids in `covers`; the app checks every one.',
+    '',
+    ...requirements.map((r) => `- ${requirementLine(r)}`),
+    '',
+  ].join('\n');
+}
+
 /** The ids named in a list of covered or excluded items ("FR-12", "FR-12: reports", "FR-12, FR-13"). Pure. */
 function idsIn(items: string[]): Set<string> {
   return new Set(items.flatMap((item) => [...item.matchAll(REQUIREMENT_ID)].map((m) => m[0])));
 }
 
-/** What of the brief has no task: its ids nobody covers or excludes, then the analyst's own list. Pure. */
-function uncoveredOf(briefIds: string[], output: BriefProposalOutput): string[] {
+/** What of the brief has no task: its requirements nobody covers or excludes, then the analyst's own list. Pure. */
+function uncoveredOf(requirements: BriefRequirement[], output: BriefProposalOutput): string[] {
   const covered = idsIn(output.tasks.flatMap((t) => cleanList(t.covers)));
   const excluded = idsIn(notBuiltOf(output.notBuilt).map((n) => n.what));
-  const ids = briefIds.filter((id) => !covered.has(id) && !excluded.has(id));
+  const open = requirements.filter((r) => !covered.has(r.id) && !excluded.has(r.id));
   // The analyst's lines about ids the app already lists are not said twice
-  const listed = new Set(ids);
-  const inBrief = new Set(briefIds);
+  const listed = new Set(open.map((r) => r.id));
+  const inBrief = new Set(requirements.map((r) => r.id));
+  const shown = open.map(requirementLine);
   const rest = cleanList(output.remaining).filter((line) => {
     const named = [...idsIn([line])];
     return !named.length || named.some((id) => !listed.has(id) && !covered.has(id) && !excluded.has(id)) || named.every((id) => !inBrief.has(id));
   });
-  return [...ids, ...rest.filter((line) => !listed.has(line))];
+  const seen = new Set(shown);
+  return [...shown, ...rest.filter((line) => !seen.has(line))];
 }
 
 const titleKey = (title: string) => title.replace(/\s+/g, ' ').trim().toLowerCase();
@@ -306,7 +439,7 @@ function mergeParts(parts: BriefProposalOutput[]): BriefProposalOutput {
 }
 
 /** The request for the next part: what exists, what is left. The titles are the analyst's own, sent back to it. Pure. */
-function nextPartPrompt(readPath: string, projectPath: string, soFar: BriefProposalOutput, left: string[]): string {
+function nextPartPrompt(readPath: string, projectPath: string, soFar: BriefProposalOutput, left: string[], requirementsPath?: string): string {
   const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
   const tasks = soFar.tasks.map((t) => `- ${oneLine(t.key)} — ${oneLine(t.title)}${cleanList(t.covers).length ? ` [covers: ${cleanList(t.covers).join(', ')}]` : ''}`);
   const epics = soFar.epics.map((e) => `- ${oneLine(e.key)} — ${oneLine(e.title)}`);
@@ -325,10 +458,11 @@ function nextPartPrompt(readPath: string, projectPath: string, soFar: BriefPropo
     'Tasks so far:',
     ...tasks,
     '',
-    "Parts of the brief no task covers yet (requirement ids the app found in the brief's text, and your own list from the last part):",
+    "Parts of the brief no task covers yet (requirements the app found in the brief's text, and your own list from the last part):",
     ...left.map((line) => `- ${oneLine(line)}`),
     '',
     'Every one of them gets a task now or in a later part, or goes under `notBuilt` with the user\'s words that exclude it (or what it is, when it is not something to build). List in `remaining` what is still left after this part.',
+    ...(requirementsPath ? [`Name the app's requirement ids (REQ-n, listed in ${requirementsPath}) in \`covers\` and in \`notBuilt\`, so the app can check them.`] : []),
   ].join('\n');
 }
 
@@ -498,9 +632,20 @@ export async function analyzeBrief(options: AnalyzeBriefOptions): Promise<BriefP
       },
     });
 
+  // What the app checks itself. A brief without its own ids gets the app's (REQ-n), written next to it for the analyst
+  const requirements = briefRequirements(briefText(brief.readPath));
+  let requirementsPath: string | undefined;
+  if (requirements.some((r) => r.label)) {
+    requirementsPath = join(brief.dir, 'requirements.md');
+    writeFileSync(requirementsPath, requirementsMarkdown(requirements), 'utf-8');
+  }
+
   const result = await part(
     [
       `The brief is at ${brief.readPath}. Read all of it.`,
+      ...(requirementsPath
+        ? [`The brief does not number its requirements. The app found ${requirements.length} in its headings and list items and gave each an id: ${requirementsPath}. Read it too. Name these ids in \`covers\` (and in \`notBuilt\` for what is left out or is nothing to build); the app checks every one.`]
+        : []),
       `The project root is ${projectPath}.`,
       clarify
         ? 'Clarification: ON. Follow "CLARIFY BEFORE YOU PROPOSE" in your instructions, then propose.'
@@ -513,34 +658,42 @@ export async function analyzeBrief(options: AnalyzeBriefOptions): Promise<BriefP
   if (!result.output) throw new BriefError('The analyst did not return a proposal. Try again.');
 
   // The whole brief becomes tasks: the analyst is asked for the next part while something has none.
-  // The brief's own requirement ids are checked here, not taken from what the analyst says is left
-  const briefIds = briefRequirementIds(briefText(brief.readPath));
+  // The brief's requirements are checked here, not taken from what the analyst says is left
   const parts: BriefProposalOutput[] = [result.output];
   let merged = mergeParts(parts);
-  let left = uncoveredOf(briefIds, merged);
+  let left = uncoveredOf(requirements, merged);
   // Every part is a model session. The run ends when a part adds no task and no exclusion it had
-  // not given already, when parts in a row leave as much of the brief without a task, or at the
-  // limit of parts; what is left is shown with the proposal
+  // not given already, or when parts in a row cover nothing more of the brief (see MAX_STALE_PARTS);
+  // what is left is shown with the proposal
+  const best = { accounted: accountedFor(requirements, merged), left: left.length };
   let stale = 0;
-  while (left.length && parts.length < MAX_PARTS && !signal?.aborted) {
+  while (left.length && !signal?.aborted) {
     onProgress?.(`The brief is larger than one answer: ${merged.tasks.length} task(s) so far, ${left.length} part(s) of the brief still without a task; the analyst continues`);
     let next: BriefProposalOutput | undefined;
     try {
-      next = (await part(nextPartPrompt(brief.readPath, projectPath, merged, left), false)).output ?? undefined;
+      next = (await part(nextPartPrompt(brief.readPath, projectPath, merged, left, requirementsPath), false)).output ?? undefined;
     } catch {
       // What there is stays; the rest is shown as not covered
     }
     if (!next) break;
-    const before = { tasks: merged.tasks.length, excluded: notBuiltOf(merged.notBuilt).length, left: left.length };
+    const before = { tasks: merged.tasks.length, excluded: notBuiltOf(merged.notBuilt).length };
     parts.push(next);
     merged = mergeParts(parts);
-    left = uncoveredOf(briefIds, merged);
+    left = uncoveredOf(requirements, merged);
     if (merged.tasks.length === before.tasks && notBuiltOf(merged.notBuilt).length === before.excluded) break;
-    stale = left.length < before.left ? 0 : stale + 1;
+    // Progress is measured against the best so far, not the last part: a list that grows and
+    // shrinks back again is no progress, so the run cannot go on forever
+    const accounted = accountedFor(requirements, merged);
+    const progressed = accounted > best.accounted || left.length < best.left;
+    best.accounted = Math.max(best.accounted, accounted);
+    best.left = Math.min(best.left, left.length);
+    stale = progressed ? 0 : stale + 1;
     if (stale >= MAX_STALE_PARTS) break;
   }
 
-  const proposal = { ...normalizeProposal(brief.briefId, merged), clarifications, uncovered: left };
+  const normalized = normalizeProposal(brief.briefId, merged);
+  const tasks = normalized.tasks.map((t) => ({ ...t, covers: labelledCovers(t.covers, requirements) }));
+  const proposal = { ...normalized, tasks, clarifications, uncovered: left };
   if (!proposal.tasks.length) throw new BriefError('The analyst found nothing to build in this brief.');
   if (left.length) onProgress?.(`${left.length} part(s) of the brief have no task: they are listed with the proposal`);
   if (clarifications.length) writeFileSync(join(brief.dir, 'clarifications.md'), clarificationsMarkdown(clarifications), 'utf-8');
