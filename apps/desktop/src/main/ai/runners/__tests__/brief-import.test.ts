@@ -9,7 +9,7 @@ vi.mock('../../prompts/prompt-loader', () => ({ tryLoadPrompt: () => 'You are th
 vi.mock('../../../ipc-handlers/feature-settings-helper', () => ({ getFeatureSettings: () => ({ model: 'opus', thinkingLevel: 'high' }) }));
 
 import { runClaudeTask } from '../../claude-code/task';
-import { BriefError, analyzeBrief, appendBriefAnswers, briefRequirementIds, docxText, normalizeProposal, recordBriefAnswers, openQuestionsByTask, readProposalQuestions, storeBrief, taskDescription } from '../brief-import';
+import { BriefError, analyzeBrief, appendBriefAnswers, briefRequirementIds, briefRequirementItems, briefRequirements, docxText, normalizeProposal, recordBriefAnswers, openQuestionsByTask, readProposalQuestions, storeBrief, taskDescription } from '../brief-import';
 import type { BriefProposalOutput } from '../../schema/brief-proposal';
 import { HOST_BSDTAR, makeZip } from '../../../platform/__tests__/host-bsdtar';
 
@@ -275,20 +275,36 @@ describe('the whole brief becomes tasks, whatever its size', () => {
     run.mockReset();
   });
 
-  it('never runs more parts than its limit, and says what is left', async () => {
+  it('has no limit on parts: a brief with many requirements gets them all while each part covers more', async () => {
     const run = vi.mocked(runClaudeTask);
     run.mockReset();
     let n = 0;
-    // Always one requirement covered and more left: honest progress that would never end
+    // One requirement covered per part, and more left: honest progress, well past the old 16 parts
     run.mockImplementation(async () => {
       n++;
-      return round([{ ...covering(`T${n}`, [`FR-${n}`]), title: `Requirement ${n}` }], { remaining: Array.from({ length: 200 - n }, (_, i) => `FR-${n + 1 + i}`) }) as never;
+      return round([{ ...covering(`T${n}`, [`FR-${n}`]), title: `Requirement ${n}` }], { remaining: Array.from({ length: 40 - n }, (_, i) => `FR-${n + 1 + i}`) }) as never;
     });
-    const text = Array.from({ length: 200 }, (_, i) => `FR-${i + 1} something.`).join(' ');
+    const text = Array.from({ length: 40 }, (_, i) => `FR-${i + 1} something.`).join(' ');
     const proposal = await analyzeBrief({ projectPath: project(), input: { text, clarify: false } });
-    expect(run.mock.calls.length).toBeLessThanOrEqual(16);
-    expect(proposal.tasks.length).toBe(run.mock.calls.length);
-    expect(proposal.uncovered?.length).toBe(200 - run.mock.calls.length);
+    expect(run).toHaveBeenCalledTimes(40);
+    expect(proposal.tasks).toHaveLength(40);
+    expect(proposal.uncovered).toEqual([]);
+    run.mockReset();
+  });
+
+  it('ends a run whose list of what is left only grows and shrinks back: progress counts against the best so far', async () => {
+    const run = vi.mocked(runClaudeTask);
+    run.mockReset();
+    let n = 0;
+    // Each part adds a task, but what is left goes 2, 3, 2, 3…: it never gets below its best
+    run.mockImplementation(async () => {
+      n++;
+      const remaining = n % 2 ? ['Section 8', 'Section 9'] : ['Section 8', 'Section 9', 'Section 10'];
+      return round([{ ...task(`T${n}`), title: `Task ${n}` }], { remaining }) as never;
+    });
+    const proposal = await analyzeBrief({ projectPath: project(), input: { text: 'A bakery app', clarify: false } });
+    expect(run).toHaveBeenCalledTimes(3);
+    expect(proposal.uncovered).toEqual(['Section 8', 'Section 9']);
     run.mockReset();
   });
 
@@ -316,6 +332,105 @@ describe('the whole brief becomes tasks, whatever its size', () => {
     const md = taskDescription(proposal.tasks[0], '.vibe-teamlead/briefs/b/brief.md');
     expect(md).toMatch(/FR-1, NFR-02/);
     expect(md).toMatch(/in full/i);
+  });
+});
+
+// A brief that does not number its requirements is checked too: by its headings and list items
+describe('a brief without requirement ids', () => {
+  const epics = [{ key: 'E1', title: 'Planner', summary: '' }];
+  const round = (tasks: ReturnType<typeof task>[], rest: Partial<typeof done> = {}): { output: BriefProposalOutput } =>
+    ({ output: { title: 'Planner', summary: 's', epics, tasks, assumptions: [], openQuestions: [], ...done, ...rest } as BriefProposalOutput });
+  const covering = (key: string, covers: string[]) => ({ ...task(key), title: `${key} work`, covers });
+  const brief = [
+    '# Планер',
+    '',
+    'Застосунок для планування.',
+    '',
+    '## Задачі',
+    '',
+    '- Створення задачі з **назвою** і терміном',
+    '- [ ] Перетягування задач між днями',
+    '  - на мобільному — довгим натиском',
+    '',
+    '## Звіти',
+    '',
+    'Тижневий звіт у PDF.',
+    '',
+    '```',
+    '- not a requirement',
+    '```',
+    '| Column | Value |',
+  ].join('\n');
+
+  it('finds the most detailed headings and list items, each with its place in the brief', () => {
+    expect(briefRequirementItems(brief)).toEqual([
+      { id: 'REQ-1', label: 'Планер › Задачі › Створення задачі з назвою і терміном' },
+      { id: 'REQ-2', label: 'Планер › Задачі › Перетягування задач між днями › на мобільному — довгим натиском' },
+      { id: 'REQ-3', label: 'Планер › Звіти' },
+    ]);
+  });
+
+  it('reads outline numbers, numbered items and bullets of converted documents, and skips a table of contents', () => {
+    const text = [
+      'Зміст',
+      '1. Вступ ........ 2',
+      '1. Загальні вимоги',
+      '1.1 Користувачі',
+      '\t•\tРеєстрація за email',
+      '\t•\tВхід через Google',
+      '1.2 Сповіщення',
+      '2. Інтеграції',
+      '2.1. Google Calendar',
+      'a) Синхронізація подій',
+      'b) Імпорт календарів',
+    ].join('\n');
+    expect(briefRequirementItems(text).map((r) => r.label)).toEqual([
+      'Загальні вимоги › Користувачі › Реєстрація за email',
+      'Загальні вимоги › Користувачі › Вхід через Google',
+      'Загальні вимоги › Сповіщення',
+      'Інтеграції › Google Calendar › Синхронізація подій',
+      'Інтеграції › Google Calendar › Імпорт календарів',
+    ]);
+  });
+
+  it('leaves prose and a brief with ids of its own as they were', () => {
+    expect(briefRequirementItems('A planner app.\nWith tasks and reports.\n- one item')).toEqual([]);
+    expect(briefRequirements('FR-1 a. FR-2 b. FR-3 c.\n- item one\n- item two\n- item three')).toEqual([{ id: 'FR-1' }, { id: 'FR-2' }, { id: 'FR-3' }]);
+  });
+
+  it('gives the analyst the requirements it found, and asks again for one no task covers, whatever the analyst says', async () => {
+    const run = vi.mocked(runClaudeTask);
+    run.mockReset();
+    // The analyst says nothing is left, but covered only one of three
+    run.mockResolvedValueOnce(round([covering('T1', ['REQ-1'])]) as never);
+    run.mockResolvedValueOnce(round([covering('T2', ['REQ-2'])], { notBuilt: [{ what: 'REQ-3', why: 'The user said: no reports' }] }) as never);
+    const projectPath = mkdtempSync(join(tmpdir(), 'vtl-brief-'));
+
+    const proposal = await analyzeBrief({ projectPath, input: { text: brief, clarify: false } });
+
+    expect(run).toHaveBeenCalledTimes(2);
+    const first = run.mock.calls[0][0].prompt;
+    expect(first).toMatch(/found 3 in its headings and list items/);
+    const file = join(projectPath, '.vibe-teamlead', 'briefs', proposal.briefId, 'requirements.md');
+    expect(first).toContain(file);
+    expect(readFileSync(file, 'utf-8')).toContain('- REQ-2: Планер › Задачі › Перетягування задач між днями');
+    const second = run.mock.calls[1][0].prompt;
+    expect(second).toContain('REQ-2: Планер › Задачі › Перетягування');
+    expect(second).toContain('REQ-3: Планер › Звіти');
+    expect(second).not.toMatch(/REQ-1:/);
+    expect(proposal.uncovered).toEqual([]);
+    // The team sees what each id stands for
+    expect(proposal.tasks[0].covers).toEqual(['REQ-1 (Планер › Задачі › Створення задачі з назвою і терміном)']);
+  });
+
+  it('shows what of the brief is still without a task when the analyst stops covering more', async () => {
+    const run = vi.mocked(runClaudeTask);
+    run.mockReset();
+    run.mockResolvedValueOnce(round([covering('T1', ['REQ-1'])]) as never);
+    run.mockResolvedValueOnce(round([]) as never);
+    const proposal = await analyzeBrief({ projectPath: mkdtempSync(join(tmpdir(), 'vtl-brief-')), input: { text: brief, clarify: false } });
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(proposal.uncovered).toEqual(['REQ-2: Планер › Задачі › Перетягування задач між днями › на мобільному — довгим натиском', 'REQ-3: Планер › Звіти']);
   });
 });
 

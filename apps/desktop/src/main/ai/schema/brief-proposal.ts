@@ -27,7 +27,7 @@ export const BriefTaskSchema = z.object({
     'testing',
   ]),
   sourceSection: z.string().describe('Heading or short phrase of the brief this comes from'),
-  covers: z.array(z.string()).describe("The brief's requirement ids this task builds in full (FR-12, NFR-03…), exactly as the brief writes them; empty when the brief has no ids"),
+  covers: z.array(z.string()).describe("The brief's requirement ids this task builds in full (FR-12, NFR-03…), exactly as the brief writes them; for a brief without ids, the app's REQ-n ids of its headings and list items"),
 });
 
 export const BriefProposalSchema = z.object({
