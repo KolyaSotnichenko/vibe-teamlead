@@ -2,6 +2,11 @@
 
 Notable changes to Vibe Teamlead. Versions follow [Semantic Versioning](https://semver.org).
 
+## 2.0.0-beta.73 - 2026-12-08
+
+- Spec documents: no limit on the number of tasks. A run used to end after 16 parts (about 400 tasks); now a complex project gets as many as it needs, and the run ends only when two parts in a row cover nothing more of the document (measured against the best so far, so it always ends).
+- Spec documents without numbered requirements are checked too. Their most detailed headings and list items (Markdown, bullets, outline numbers such as 3.2.1, sub-items) get ids REQ-1, REQ-2…, saved next to the document in `requirements.md`; the analyst is asked again about every one no task covers, as with FR-12, and each task shows what its REQ ids stand for. A PDF is still checked only by the analyst's own list.
+
 ## 2.0.0-beta.72 - 2026-11-25
 
 - Spec documents: the analyst covers the whole document, whatever its size. It used to propose at most 30 tasks and, for a larger document, only its first phase; the rest never became tasks and the review did not say so. Now a large document comes in parts of about 25 tasks until nothing is left; phases and priorities set the order, never what is left out; no MVP or simplified version of a requirement. The app finds the document's numbered requirements itself (FR-12, NFR-03) and asks again for any that no task covers. The review shows first what still has no task (**Not the whole brief**) and, apart, what was left out by your own words.
